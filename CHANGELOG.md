@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-02
+
+- Fix weighted upstream selection, circuit recovery and failover for replayable requests.
+- Default to 32 idle connections per upstream. Explicit connection pool settings take precedence.
+- Batch API key usage timestamps every five seconds and flush remaining changes on graceful shutdown.
+- Persist a verifier for newly created and rotated API keys so they continue working after restart. Rotation, revocation and deletion refresh the running proxy immediately.
+- **Upgrade from 0.0.8 or earlier:** existing API key records that contain only a prefix require rotation. After upgrading, rotate each affected key in the admin UI, save the returned full key and update its clients. Full keys cannot be recovered from their prefixes.
+
 ## [0.0.8] - 2026-10-10
 
 ### Added

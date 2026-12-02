@@ -33,10 +33,10 @@ func (c *RouteAuthConfig) HasAuth() bool {
 
 // ApiKeyEntry is the compiled runtime representation of an API key.
 type ApiKeyEntry struct {
-	ID        string
-	Secret    string
-	ExpiresAt *string // ISO8601 or nil
-	Status    string
+	ID         string
+	SecretHash string
+	ExpiresAt  *string // ISO8601 or nil
+	Status     string
 }
 
 type Route struct {

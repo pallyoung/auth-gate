@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -262,8 +263,9 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 					keyValue = c.Query("api_key")
 				}
 				if keyValue != "" {
+					digest := store.ApiKeyDigest(keyValue)
 					for _, key := range route.ApiKeys {
-						if key.Status == "active" && key.Secret == keyValue {
+						if key.Status == "active" && subtle.ConstantTimeCompare([]byte(key.SecretHash), []byte(digest)) == 1 {
 							// 检查过期
 							expired := false
 							if key.ExpiresAt != nil {

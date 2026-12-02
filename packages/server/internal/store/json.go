@@ -316,14 +316,15 @@ func (s *JSONStore) migrateAuthRules() {
 					prefix = prefix[:8]
 				}
 				g.apiKeys = append(g.apiKeys, ApiKey{
-					ID:        uuid.New().String(),
-					RouteID:   rule.RouteID,
-					Name:      "Migrated Key",
-					KeyPrefix: prefix,
-					Secret:    secret,
-					Status:    "active",
-					CreatedAt: now,
-					UpdatedAt: now,
+					ID:         uuid.New().String(),
+					RouteID:    rule.RouteID,
+					Name:       "Migrated Key",
+					KeyPrefix:  prefix,
+					Secret:     secret,
+					SecretHash: ApiKeyDigest(secret),
+					Status:     "active",
+					CreatedAt:  now,
+					UpdatedAt:  now,
 				})
 			}
 		case "gateway":
@@ -432,8 +433,12 @@ func (s *JSONStore) GetApiKey(id string) (*ApiKey, error) {
 func (s *JSONStore) FindApiKeyBySecret(secret string) (*ApiKey, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if secret == "" {
+		return nil, sql.ErrNoRows
+	}
+	digest := ApiKeyDigest(secret)
 	for _, k := range s.data.ApiKeys {
-		if k.Secret == secret {
+		if k.SecretHash == digest {
 			return &k, nil
 		}
 	}
@@ -456,6 +461,9 @@ func (s *JSONStore) CreateApiKey(k *ApiKey) error {
 	if k.Status == "" {
 		k.Status = "active"
 	}
+	if k.Secret != "" {
+		k.SecretHash = ApiKeyDigest(k.Secret)
+	}
 	s.data.ApiKeys[k.ID] = *k
 	return s.save()
 }
@@ -472,6 +480,9 @@ func (s *JSONStore) UpdateApiKey(k *ApiKey) error {
 		k.LastUsedAt = current.LastUsedAt
 	}
 	k.UpdatedAt = time.Now()
+	if k.Secret != "" {
+		k.SecretHash = ApiKeyDigest(k.Secret)
+	}
 	s.data.ApiKeys[k.ID] = *k
 	return s.save()
 }

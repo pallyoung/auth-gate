@@ -125,9 +125,9 @@ func RegisterRoutes(group *gin.RouterGroup, routerMgr *router.Manager, db store.
 
 		editor.POST("/route-api-keys/:routeId", createApiKey(db, routerMgr))
 		editor.PUT("/api-keys/:id", updateApiKey(db))
-		editor.POST("/api-keys/:id/rotate", rotateApiKey(db))
-		editor.POST("/api-keys/:id/expire", expireApiKey(db))
-		editor.DELETE("/api-keys/:id", deleteApiKey(db))
+		editor.POST("/api-keys/:id/rotate", rotateApiKey(db, routerMgr))
+		editor.POST("/api-keys/:id/expire", expireApiKey(db, routerMgr))
+		editor.DELETE("/api-keys/:id", deleteApiKey(db, routerMgr))
 
 		editor.POST("/config/reload", reloadConfig(routerMgr))
 	}
@@ -1284,7 +1284,7 @@ func updateApiKey(db store.Store) gin.HandlerFunc {
 	}
 }
 
-func rotateApiKey(db store.Store) gin.HandlerFunc {
+func rotateApiKey(db store.Store, routerMgr *router.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("id")
 		svc := apikeyservice.NewService(db)
@@ -1293,6 +1293,7 @@ func rotateApiKey(db store.Store) gin.HandlerFunc {
 			writeServiceError(c, err)
 			return
 		}
+		routerMgr.Reload()
 		c.JSON(http.StatusOK, dto.ApiKeyCreateResponse{
 			ApiKeyResponse: dto.ApiKeyResponseFromKey(*key),
 			Secret:         secret,
@@ -1300,7 +1301,7 @@ func rotateApiKey(db store.Store) gin.HandlerFunc {
 	}
 }
 
-func expireApiKey(db store.Store) gin.HandlerFunc {
+func expireApiKey(db store.Store, routerMgr *router.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("id")
 		svc := apikeyservice.NewService(db)
@@ -1308,11 +1309,12 @@ func expireApiKey(db store.Store) gin.HandlerFunc {
 			writeServiceError(c, err)
 			return
 		}
+		routerMgr.Reload()
 		c.JSON(http.StatusOK, httpresponse.Message{Message: "expired"})
 	}
 }
 
-func deleteApiKey(db store.Store) gin.HandlerFunc {
+func deleteApiKey(db store.Store, routerMgr *router.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("id")
 		svc := apikeyservice.NewService(db)
@@ -1320,6 +1322,7 @@ func deleteApiKey(db store.Store) gin.HandlerFunc {
 			writeServiceError(c, err)
 			return
 		}
+		routerMgr.Reload()
 		c.JSON(http.StatusOK, httpresponse.Message{Message: "deleted"})
 	}
 }

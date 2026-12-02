@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"strings"
@@ -107,16 +109,23 @@ func ParseAuthConfig(s string) AuthConfig {
 	return cfg
 }
 
+// ApiKeyDigest derives the verifier for a randomly generated API key.
+func ApiKeyDigest(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
 // ApiKey represents a named API key for route-level authentication.
 // Multiple ApiKeys can exist per route, each with its own expiration and lifecycle.
 type ApiKey struct {
 	ID         string     `json:"id"`
 	RouteID    string     `json:"route_id"`
 	Name       string     `json:"name"`
-	KeyPrefix  string     `json:"key_prefix"`  // first 8 chars for display
-	Secret     string     `json:"-"`           // full secret, never serialized to JSON
-	ExpiresAt  *time.Time `json:"expires_at"`  // nil = never expires
-	Status     string     `json:"status"`      // active / expired / revoked
+	SecretHash string     `json:"secret_hash,omitempty"`
+	KeyPrefix  string     `json:"key_prefix"` // first 8 chars for display
+	Secret     string     `json:"-"`          // full secret, never serialized to JSON
+	ExpiresAt  *time.Time `json:"expires_at"` // nil = never expires
+	Status     string     `json:"status"`     // active / expired / revoked
 	LastUsedAt *time.Time `json:"last_used_at"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`

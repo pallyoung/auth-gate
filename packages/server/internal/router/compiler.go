@@ -93,10 +93,10 @@ func compileRoutes(routes []store.Route, authConfigs map[string]store.RouteAuthC
 	for _, key := range apiKeys {
 		if key.Status == "active" {
 			apiKeysByRoute[key.RouteID] = append(apiKeysByRoute[key.RouteID], ApiKeyEntry{
-				ID:        key.ID,
-				Secret:    key.Secret,
-				ExpiresAt: timePtrToStringPtr(key.ExpiresAt),
-				Status:    key.Status,
+				ID:         key.ID,
+				SecretHash: key.SecretHash,
+				ExpiresAt:  timePtrToStringPtr(key.ExpiresAt),
+				Status:     key.Status,
 			})
 		}
 	}
