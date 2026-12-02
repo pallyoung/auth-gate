@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -29,36 +28,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// balancer holds per-route weighted round-robin state.
-type balancer struct {
-	backends []store.Backend
-	mu       sync.Mutex
-	index    int
-	cs       []int
-}
-
-// circuitBreaker is a per-backend failure tracker that opens (rejects) traffic
-// after consecutive failures exceed the threshold, and recovers automatically.
-type circuitBreaker struct {
-	mu          sync.Mutex
-	failures    int
-	lastFailure time.Time
-	state       int // 0=closed, 1=open, 2=half-open
-}
-
-type circuitState struct {
-	mu       sync.Mutex
-	breakers map[string]*circuitBreaker
-}
-
-const (
-	circuitFailureThreshold = 5
-	circuitRecoveryWindow   = 30 * time.Second
-	circuitClosed           = 0
-	circuitOpen             = 1
-	circuitHalfOpen         = 2
-)
-
 // accessLogEntry is a structured JSON log entry written to stdout on every proxied request.
 type accessLogEntry struct {
 	Host             string `json:"host"`
@@ -76,8 +45,6 @@ type accessLogEntry struct {
 	AuthResult       string `json:"auth_result"`
 }
 
-var cs *circuitState
-
 // accessWriter delegates to the current os.Stdout on every Write call,
 // so tests can redirect os.Stdout after package init and still capture output.
 type accessWriter struct{}
@@ -88,15 +55,6 @@ func (accessWriter) Write(p []byte) (int, error) {
 
 // accessLogger writes structured JSON access logs to stdout (not stderr).
 var accessLogger = log.New(accessWriter{}, "", log.LstdFlags)
-
-var (
-	errInvalidRuntimeBackend = errors.New("invalid runtime backend")
-	errNoBackendConfigured   = errors.New("no backend configured")
-)
-
-func init() {
-	cs = &circuitState{breakers: map[string]*circuitBreaker{}}
-}
 
 // transportKey identifies a reusable base http.Transport by its effective
 // timeout and connection-pool settings.
@@ -125,7 +83,7 @@ func (tc *transportCache) get(key transportKey) *http.Transport {
 	}
 	maxIdle := key.MaxIdleConns
 	if maxIdle <= 0 {
-		maxIdle = 2
+		maxIdle = 32
 	}
 	t := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: key.DialTimeout}).DialContext,
@@ -138,154 +96,6 @@ func (tc *transportCache) get(key transportKey) *http.Transport {
 }
 
 var defaultTransportCache = newTransportCache()
-
-func (cs *circuitState) recordFailure(backendURL string) {
-	if backendURL == "" {
-		return
-	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cb, ok := cs.breakers[backendURL]
-	if !ok {
-		cb = &circuitBreaker{}
-		cs.breakers[backendURL] = cb
-	}
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	cb.failures++
-	cb.lastFailure = time.Now()
-	if cb.failures >= circuitFailureThreshold {
-		cb.state = circuitOpen
-		metrics.RecordCircuitState(backendURL, circuitOpen)
-	}
-}
-
-func (cs *circuitState) recordSuccess(backendURL string) {
-	if backendURL == "" {
-		return
-	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cb, ok := cs.breakers[backendURL]
-	if !ok {
-		return
-	}
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	if cb.state != circuitClosed {
-		cb.state = circuitClosed
-		metrics.RecordCircuitState(backendURL, circuitClosed)
-	}
-	cb.failures = 0
-}
-
-func (cs *circuitState) isOpen(backendURL string) bool {
-	if backendURL == "" {
-		return false
-	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cb, ok := cs.breakers[backendURL]
-	if !ok {
-		return false
-	}
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	switch cb.state {
-	case circuitOpen:
-		if time.Since(cb.lastFailure) > circuitRecoveryWindow {
-			cb.state = circuitHalfOpen
-			metrics.RecordCircuitState(backendURL, circuitHalfOpen)
-			return false // allow one probe through
-		}
-		return true
-	case circuitHalfOpen:
-		return false
-	default:
-		return false
-	}
-}
-
-func newBalancer(backends []store.Backend) *balancer {
-	if len(backends) == 0 {
-		return nil
-	}
-	cs := make([]int, len(backends))
-	w := 0
-	for i, b := range backends {
-		w += b.Weight
-		cs[i] = w
-	}
-	return &balancer{backends: backends, index: 0, cs: cs}
-}
-
-func (b *balancer) pick() (store.Backend, bool) {
-	if len(b.backends) == 1 {
-		bk := b.backends[0]
-		if cs.isOpen(bk.URL) {
-			return store.Backend{}, false
-		}
-		return bk, true
-	}
-	// Weighted round-robin, skipping open backends.
-	b.mu.Lock()
-	limit := b.cs[len(b.cs)-1]
-	attempts := 0
-	selected := 0
-	// Try up to 2× backends to find an open one; if all are open, return the last one.
-	for attempts < len(b.backends)*2 {
-		idx := b.index % limit
-		b.index++
-		for i, w := range b.cs {
-			if idx < w {
-				selected = i
-				break
-			}
-		}
-		if !cs.isOpen(b.backends[selected].URL) {
-			b.mu.Unlock()
-			return b.backends[selected], true
-		}
-		attempts++
-	}
-	b.mu.Unlock()
-	// All open — return last pick anyway so the request is counted.
-	return b.backends[selected], true
-}
-
-// retryTransport wraps a base http.RoundTripper and retries failed requests
-// up to maxRetries times for idempotent methods on transient errors.
-type retryTransport struct {
-	base       http.RoundTripper
-	maxRetries int
-}
-
-func newRetryTransport(base http.RoundTripper, maxRetries int) http.RoundTripper {
-	if maxRetries <= 0 {
-		return base
-	}
-	return &retryTransport{base: base, maxRetries: maxRetries}
-}
-
-func (rt *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	var lastErr error
-	for attempt := 0; attempt <= rt.maxRetries; attempt++ {
-		resp, err := rt.base.RoundTrip(req)
-		if err == nil {
-			return resp, nil
-		}
-		lastErr = err
-		// Only retry GET/HEAD/OPTIONS — others are not safe
-		if req.Method != http.MethodGet && req.Method != http.MethodHead && req.Method != http.MethodOptions {
-			return resp, err
-		}
-		// Transient errors worth retrying
-		if !isRetryableError(err) {
-			return resp, err
-		}
-	}
-	return nil, lastErr
-}
 
 func isRetryableError(err error) bool {
 	if err == nil {
@@ -342,12 +152,6 @@ func (wt *writeTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return wt.base.RoundTrip(req)
 }
 
-// isWebSocketRequest returns true if the request is a WebSocket upgrade.
-func isWebSocketRequest(h *http.Header) bool {
-	return strings.EqualFold(h.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(h.Get("Connection")), "upgrade")
-}
-
 func forwardedProto(req *http.Request) string {
 	if req != nil {
 		if req.TLS != nil {
@@ -394,54 +198,6 @@ func requestMatchHost(authority string) string {
 func wantsHTML(r *http.Request) bool {
 	accept := r.Header.Get("Accept")
 	return strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
-}
-
-func parseRuntimeBackendURL(raw string) (*url.URL, error) {
-	backendURL, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || backendURL.Scheme == "" || backendURL.Host == "" {
-		return nil, errInvalidRuntimeBackend
-	}
-	if backendURL.Scheme != "http" && backendURL.Scheme != "https" {
-		return nil, errInvalidRuntimeBackend
-	}
-	return backendURL, nil
-}
-
-func selectRuntimeBackend(route *router.Route) (*url.URL, store.Backend, error) {
-	backends := route.EffectiveBackends()
-	if len(backends) == 0 {
-		return nil, store.Backend{}, errNoBackendConfigured
-	}
-
-	if len(backends) == 1 {
-		backendURL, err := parseRuntimeBackendURL(backends[0].URL)
-		if err != nil {
-			return nil, store.Backend{}, err
-		}
-		return backendURL, backends[0], nil
-	}
-
-	for _, backend := range backends {
-		if backend.Weight <= 0 {
-			return nil, store.Backend{}, errInvalidRuntimeBackend
-		}
-	}
-
-	bl := newBalancer(backends)
-	if bl == nil {
-		return nil, store.Backend{}, errInvalidRuntimeBackend
-	}
-
-	picked, ok := bl.pick()
-	if !ok {
-		return nil, store.Backend{}, errNoBackendConfigured
-	}
-
-	backendURL, err := parseRuntimeBackendURL(picked.URL)
-	if err != nil {
-		return nil, store.Backend{}, err
-	}
-	return backendURL, picked, nil
 }
 
 func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gin.HandlerFunc {
@@ -517,13 +273,7 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 							}
 							if !expired {
 								authenticated = true
-								go func(keyID string) {
-									if k, err := routerMgr.DB().GetApiKey(keyID); err == nil {
-										now := time.Now()
-										k.LastUsedAt = &now
-										routerMgr.DB().UpdateApiKey(k)
-									}
-								}(key.ID)
+								routerMgr.DB().RecordApiKeyUse(key.ID, time.Now())
 								break
 							}
 						}
@@ -605,106 +355,22 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 
 		requestID := uuid.New().String()
 
-		// WebSocket detection: before backend URL parsing so empty-backend routes work
-		if isWebSocketRequest(&c.Request.Header) {
-			backendURL, _, err := selectRuntimeBackend(route)
-			if err != nil {
-				if errors.Is(err, errNoBackendConfigured) {
-					handleWebSocket(c, nil, route)
-					return
-				}
-				c.JSON(http.StatusInternalServerError, httpresponse.ErrorEnvelope{
-					Error: httpresponse.ErrorDetail{
-						Code:    "invalid_backend",
-						Message: "invalid backend",
-					},
-				})
-				return
+		if route.Pool == nil {
+			status, message := http.StatusInternalServerError, "invalid backend"
+			if len(route.EffectiveBackends()) == 0 && strings.EqualFold(c.GetHeader("Upgrade"), "websocket") && strings.Contains(strings.ToLower(c.GetHeader("Connection")), "upgrade") {
+				status, message = http.StatusBadGateway, "WebSocket backend not configured"
 			}
-			handleWebSocket(c, backendURL, route)
+			c.JSON(status, httpresponse.ErrorEnvelope{Error: httpresponse.ErrorDetail{Code: "invalid_backend", Message: message}})
 			return
 		}
-
-		backendURL, picked, err := selectRuntimeBackend(route)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, httpresponse.ErrorEnvelope{
-				Error: httpresponse.ErrorDetail{
-					Code:    "invalid_backend",
-					Message: "invalid backend",
-				},
-			})
-			return
-		}
-		backendHost := backendURL.Host
-
-		// 重试次数
-		maxRetries := 1
-		if route.RetryAttempts > 0 {
-			maxRetries = route.RetryAttempts
-		}
-
-		// 超时：优先用 per-backend 配置，否则用 route 级别
-		dialTimeout := 5 * time.Second
-		readTimeout := 30 * time.Second
-		if picked.DialTimeoutMs > 0 {
-			dialTimeout = time.Duration(picked.DialTimeoutMs) * time.Millisecond
-		} else if route.TimeoutMs > 0 {
-			dialTimeout = time.Duration(route.TimeoutMs) * time.Millisecond
-		}
-		if picked.ReadTimeoutMs > 0 {
-			readTimeout = time.Duration(picked.ReadTimeoutMs) * time.Millisecond
-		} else if route.TimeoutMs > 0 {
-			readTimeout = time.Duration(route.TimeoutMs) * time.Millisecond
-		}
-		if picked.DialTimeoutMs > 0 {
-			dialTimeout = time.Duration(picked.DialTimeoutMs) * time.Millisecond
-		} else if route.TimeoutMs > 0 {
-			dialTimeout = time.Duration(route.TimeoutMs) * time.Millisecond
-		}
-		if picked.ReadTimeoutMs > 0 {
-			readTimeout = time.Duration(picked.ReadTimeoutMs) * time.Millisecond
-		} else if route.TimeoutMs > 0 {
-			readTimeout = time.Duration(route.TimeoutMs) * time.Millisecond
-		}
-
-		proxy := httputil.NewSingleHostReverseProxy(backendURL)
-
-		baseTransport := defaultTransportCache.get(transportKey{
-			DialTimeout:  dialTimeout,
-			ReadTimeout:  readTimeout,
-			MaxIdleConns: picked.MaxIdleConns,
-		})
-
-		proxy.Transport = newRetryTransport(baseTransport, maxRetries)
-
-		// 修改请求
-		originalDirector := proxy.Director
+		transport := &poolTransport{route: route}
+		proxy := &httputil.ReverseProxy{Transport: transport}
 		proxy.Director = func(req *http.Request) {
-			originalDirector(req)
-			req.Host = backendHost
-
 			// 传递原始请求信息
 			req.Header.Set("X-Forwarded-Host", c.Request.Host)
 			req.Header.Set("X-Forwarded-Proto", forwardedProto(c.Request))
 			req.Header.Set("X-Forwarded-For", c.ClientIP())
 			req.Header.Set("X-Real-IP", c.ClientIP())
-
-			// 去掉前缀
-			if route.StripPrefix {
-				req.URL.Path = strings.TrimPrefix(req.URL.Path, route.PathPrefix)
-				if !strings.HasPrefix(req.URL.Path, "/") {
-					req.URL.Path = "/" + req.URL.Path
-				}
-			}
-
-			// 正则 rewrite
-			if route.RewriteTarget != "" && (route.PathMatchMode == "regex" || route.PathMatchMode == "regex_i") && route.PathRegex != nil {
-				newPath := route.PathRegex.ReplaceAllString(req.URL.Path, route.RewriteTarget)
-				if newPath != req.URL.Path {
-					log.Printf("rewrite route_id=%s: %s -> %s", route.ID, req.URL.Path, newPath)
-					req.URL.Path = newPath
-				}
-			}
 
 			// 自定义请求头：在转发前设置/删除
 			for k, v := range route.SetRequestHeaders {
@@ -723,11 +389,12 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 			}
 		}
 
-		// 错误处理：记录熔断失败
-		backendHostForError := backendHost
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("proxy upstream error route_id=%s backend=%s err=%v", route.ID, backendHostForError, err)
-			cs.recordFailure(backendHostForError)
+			log.Printf("proxy upstream error route_id=%s backend=%s err=%v", route.ID, transport.lastHost, err)
+			if errors.Is(err, errNoHealthyBackend) {
+				c.JSON(http.StatusServiceUnavailable, httpresponse.ErrorEnvelope{Error: httpresponse.ErrorDetail{Code: "no_healthy_backend", Message: "no healthy backend"}})
+				return
+			}
 			if wantsHTML(r) {
 				c.Data(http.StatusBadGateway, "text/html; charset=utf-8", []byte(badGatewayPageHTML))
 			} else {
@@ -741,18 +408,19 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 		}
 
 		proxyWriter := &proxyResponseWriter{ResponseWriter: c.Writer}
+		defer func() {
+			if transport.cancel != nil {
+				transport.cancel()
+			}
+		}()
 		proxy.ServeHTTP(proxyWriter, c.Request)
 		finalStatus := c.Writer.Status()
-		// 正常 2xx 响应记录成功（用于半开状态的恢复探测）
-		if finalStatus >= 200 && finalStatus < 300 {
-			cs.recordSuccess(backendHost)
+		if transport.upgraded && finalStatus == http.StatusOK {
+			finalStatus = http.StatusSwitchingProtocols
 		}
-
+		backendHost := transport.lastHost
 		latency := time.Since(startedAt)
 		metrics.RecordRequest(route.ID, c.Request.Method, statusLabel(finalStatus), float64(latency.Milliseconds()))
-		if backendHost != "" {
-			metrics.RecordBackendHealth(route.ID, backendHost, finalStatus < 500)
-		}
 
 		// 结构化访问日志
 		username, _ := c.Get("jwt_username")
@@ -804,133 +472,6 @@ func Handler(routerMgr *router.Manager, accessLogStore *store.AccessLogStore) gi
 	}
 }
 
-// handleWebSocket proxies a WebSocket connection by hijacking the client TCP connection
-// and piping it bidirectionally to the backend. This requires a hijackable connection
-// (not available with httptest.ResponseRecorder in tests).
-func handleWebSocket(c *gin.Context, backendURL *url.URL, route *router.Route) {
-	if backendURL == nil || backendURL.Host == "" {
-		log.Printf("WebSocket route_id=%s: no backend configured", route.ID)
-		c.JSON(http.StatusBadGateway, httpresponse.ErrorEnvelope{
-			Error: httpresponse.ErrorDetail{
-				Code:    "invalid_backend",
-				Message: "WebSocket backend not configured",
-			},
-		})
-		return
-	}
-
-	// Check hijack support before attempting to avoid panics.
-	// httptest.ResponseRecorder does not implement http.Hijacker; real TCP connections do.
-	if _, ok := c.Writer.(http.Hijacker); !ok {
-		log.Printf("WebSocket route_id=%s: ResponseWriter does not support Hijack", route.ID)
-		c.Writer.WriteHeader(http.StatusUpgradeRequired)
-		c.Abort()
-		return
-	}
-
-	hijacker := c.Writer.(http.Hijacker)
-	clientConn, _, err := hijacker.Hijack()
-	if err != nil {
-		log.Printf("WebSocket route_id=%s: hijack failed: %v", route.ID, err)
-		c.JSON(http.StatusInternalServerError, httpresponse.ErrorEnvelope{
-			Error: httpresponse.ErrorDetail{
-				Code:    "internal_error",
-				Message: "websocket upgrade failed",
-			},
-		})
-		return
-	}
-	defer clientConn.Close()
-
-	// Connect to backend
-	var dialer net.Dialer
-	backendConn, err := dialer.Dial("tcp", backendURL.Host)
-	if err != nil {
-		log.Printf("WebSocket route_id=%s: dial backend %s failed: %v", route.ID, backendURL.Host, err)
-		return
-	}
-	defer backendConn.Close()
-
-	// Build WebSocket upgrade request with all original headers preserved.
-	// Start from the backend URL and apply the same path transformations
-	// that the normal HTTP proxy Director performs (strip prefix, rewrite).
-	backendReqURL := *backendURL
-	backendReqURL.Path = c.Request.URL.Path
-	backendReqURL.RawPath = c.Request.URL.RawPath
-
-	if route.StripPrefix {
-		backendReqURL.Path = strings.TrimPrefix(backendReqURL.Path, route.PathPrefix)
-		if !strings.HasPrefix(backendReqURL.Path, "/") {
-			backendReqURL.Path = "/" + backendReqURL.Path
-		}
-		if backendReqURL.RawPath != "" {
-			backendReqURL.RawPath = strings.TrimPrefix(backendReqURL.RawPath, route.PathPrefix)
-			if !strings.HasPrefix(backendReqURL.RawPath, "/") {
-				backendReqURL.RawPath = "/" + backendReqURL.RawPath
-			}
-		}
-	}
-
-	if route.RewriteTarget != "" && (route.PathMatchMode == "regex" || route.PathMatchMode == "regex_i") && route.PathRegex != nil {
-		newPath := route.PathRegex.ReplaceAllString(backendReqURL.Path, route.RewriteTarget)
-		if newPath != backendReqURL.Path {
-			backendReqURL.Path = newPath
-		}
-	}
-
-	backendReqURL.RawQuery = c.Request.URL.RawQuery
-
-	req := &http.Request{
-		Method:     "GET",
-		URL:        &backendReqURL,
-		Host:       backendURL.Host,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     make(http.Header),
-	}
-	for k, v := range c.Request.Header {
-		req.Header[k] = v
-	}
-	req.Header.Set("X-Forwarded-Host", c.Request.Host)
-	req.Header.Set("X-Forwarded-Proto", forwardedProto(c.Request))
-	req.Header.Set("X-Forwarded-For", c.ClientIP())
-	req.Header.Set("X-Real-IP", c.ClientIP())
-
-	// Apply custom request headers from route config
-	for k, v := range route.SetRequestHeaders {
-		req.Header.Set(k, v)
-	}
-	for _, k := range route.RemoveRequestHeaders {
-		req.Header.Del(k)
-	}
-
-	if err := req.Write(backendConn); err != nil {
-		log.Printf("WebSocket route_id=%s: write request to backend failed: %v", route.ID, err)
-		return
-	}
-
-	// Read backend response (expect 101 Switching Protocols)
-	resp, err := http.ReadResponse(bufio.NewReader(backendConn), req)
-	if err != nil {
-		log.Printf("WebSocket route_id=%s: read backend response failed: %v", route.ID, err)
-		return
-	}
-
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		log.Printf("WebSocket route_id=%s: backend returned %d instead of 101", route.ID, resp.StatusCode)
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		clientConn.Write([]byte(fmt.Sprintf("HTTP/1.1 %d %s\r\n\r\n%s", resp.StatusCode, resp.Status, string(body))))
-		return
-	}
-
-	// 101 Switching Protocols — forward to client and start bidirectional proxy
-	resp.Write(clientConn)
-	pipeWebSocket(clientConn, backendConn)
-}
-
-// pipeWebSocket proxies data bidirectionally between two connections.
 // proxyResponseWriter preserves Gin's native status tracking while smoothing
 // over optional interfaces that httptest.ResponseRecorder does not implement.
 type proxyResponseWriter struct {
@@ -983,24 +524,6 @@ func statusLabel(code int) string {
 	default:
 		return "other"
 	}
-}
-
-func pipeWebSocket(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		io.Copy(a, b)
-		a.Close()
-		b.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		io.Copy(b, a)
-		a.Close()
-		b.Close()
-	}()
-	wg.Wait()
 }
 
 func routeAllowedByClaims(claims *auth.Claims, routeID string) bool {

@@ -3,6 +3,7 @@ package router
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -112,7 +113,7 @@ func compileRoutes(routes []store.Route, authConfigs map[string]store.RouteAuthC
 			Name:          route.Name,
 			Host:          normalizeStoredHost(route.Host),
 			Backend:       route.Backend,
-			Backends:      route.Backends,
+			Backends:      slices.Clone(route.Backends),
 			StripPrefix:   route.StripPrefix,
 			Enabled:       route.Enabled,
 			Priority:      route.Priority,

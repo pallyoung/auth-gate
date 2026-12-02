@@ -2,7 +2,7 @@ package proxy
 
 import (
 	"crypto/tls"
-	"errors"
+
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -593,39 +593,6 @@ func TestRouteAccessClaims_RejectsDisabledUser(t *testing.T) {
 	}
 }
 
-func TestBalancer_WeightedRoundRobin(t *testing.T) {
-	backends := []store.Backend{
-		{URL: "http://a", Weight: 2},
-		{URL: "http://b", Weight: 1},
-	}
-	bl := newBalancer(backends)
-	if bl == nil {
-		t.Fatal("newBalancer returned nil")
-	}
-
-	counts := map[string]int{"http://a": 0, "http://b": 0}
-	for i := 0; i < 30; i++ {
-		picked, _ := bl.pick()
-		counts[picked.URL]++
-	}
-	// With weight 2:1, "a" should appear roughly twice as often as "b"
-	if counts["http://a"] == 0 || counts["http://b"] == 0 {
-		t.Errorf("counts = %v, want both > 0", counts)
-	}
-	if counts["http://a"] <= counts["http://b"] {
-		t.Errorf("a (%d) should appear more than b (%d)", counts["http://a"], counts["http://b"])
-	}
-}
-
-func TestBalancer_SingleBackend(t *testing.T) {
-	bl := newBalancer([]store.Backend{{URL: "http://only", Weight: 1}})
-	for i := 0; i < 10; i++ {
-		if got, ok := bl.pick(); ok && got.URL != "http://only" {
-			t.Errorf("pick() = %q, want http://only", got.URL)
-		}
-	}
-}
-
 func TestRouteAllowedByClaims_UsesCurrentRouteAssignments(t *testing.T) {
 	claims := &auth.Claims{
 		Role:     store.RoleMember,
@@ -645,183 +612,6 @@ func TestRouteAllowedByClaims_DoesNotGrantUnassignedOperatorAccess(t *testing.T)
 
 	if routeAllowedByClaims(claims, "route-1") {
 		t.Fatal("routeAllowedByClaims() = true, want false")
-	}
-}
-
-func TestBalancer_WeightedRoundRobin_RespectsWeight(t *testing.T) {
-	backends := []store.Backend{
-		{URL: "http://a", Weight: 3},
-		{URL: "http://b", Weight: 1},
-	}
-	bl := newBalancer(backends)
-	if bl == nil {
-		t.Fatal("newBalancer returned nil")
-	}
-
-	counts := map[string]int{"http://a": 0, "http://b": 0}
-	for i := 0; i < 40; i++ {
-		picked, _ := bl.pick()
-		counts[picked.URL]++
-	}
-	// weight 3:1 — "a" must appear strictly more than "b"
-	if counts["http://a"] <= counts["http://b"] {
-		t.Errorf("a picked %d times, b picked %d times — a should dominate", counts["http://a"], counts["http://b"])
-	}
-}
-
-func TestBalancer_PicksAllBackends(t *testing.T) {
-	backends := []store.Backend{
-		{URL: "http://a", Weight: 2},
-		{URL: "http://b", Weight: 2},
-		{URL: "http://c", Weight: 2},
-	}
-	bl := newBalancer(backends)
-	seen := make(map[string]bool)
-	for i := 0; i < 30; i++ {
-		if bk, ok := bl.pick(); ok {
-			seen[bk.URL] = true
-		}
-	}
-	for _, b := range backends {
-		if !seen[b.URL] {
-			t.Errorf("backend %s never picked in 30 picks", b.URL)
-		}
-	}
-}
-
-func TestBalancer_ConsecutivePicksAreWeighted(t *testing.T) {
-	// With weight 1:1, alternating a and b, after 20 picks neither should dominate
-	backends := []store.Backend{
-		{URL: "http://a", Weight: 1},
-		{URL: "http://b", Weight: 1},
-	}
-	bl := newBalancer(backends)
-	counts := map[string]int{}
-	for i := 0; i < 20; i++ {
-		if bk, ok := bl.pick(); ok {
-			counts[bk.URL]++
-		}
-	}
-	// Both should be close to 10 each; neither should be 0 or 20
-	if counts["http://a"] == 0 || counts["http://b"] == 0 {
-		t.Errorf("with weight 1:1, got counts=%v — distribution broken", counts)
-	}
-}
-
-// mockRetryTransport is a test-only RoundTripper that can be configured to fail.
-type mockRetryTransport struct {
-	attemptCount int
-	shouldFail   bool
-}
-
-func (rt *mockRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt.attemptCount++
-	if rt.shouldFail && rt.attemptCount == 1 {
-		return nil, errors.New("connection refused")
-	}
-	return &http.Response{StatusCode: http.StatusOK, Request: req}, nil
-}
-
-func TestRetryTransport_DoesNotRetryOnSuccess(t *testing.T) {
-	mock := &mockRetryTransport{shouldFail: false}
-	rt := newRetryTransport(mock, 1)
-	client := &http.Client{Transport: rt}
-
-	req, _ := http.NewRequest(http.MethodGet, "/ok", nil)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-	if mock.attemptCount != 1 {
-		t.Errorf("attemptCount = %d, want 1", mock.attemptCount)
-	}
-}
-
-func TestRetryTransport_RetriesOnFailure(t *testing.T) {
-	mock := &mockRetryTransport{shouldFail: true}
-	rt := newRetryTransport(mock, 1)
-	client := &http.Client{Transport: rt}
-
-	req, _ := http.NewRequest(http.MethodGet, "/fail", nil)
-	resp, err := client.Do(req)
-	// First attempt fails, retry succeeds → final result is success
-	if err != nil {
-		t.Errorf("expected success after retry, got error: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-	// With maxRetries=1, should try twice (1 original + 1 retry)
-	if mock.attemptCount != 2 {
-		t.Errorf("attemptCount = %d, want 2", mock.attemptCount)
-	}
-}
-
-// verifyBackend verifies a single backend request succeeds.
-func verifyBackend(t *testing.T, backendURL string, w httptest.ResponseRecorder, req *http.Request) {
-	t.Helper()
-	if w.Code != http.StatusOK {
-		t.Errorf("backend %s: status=%d, want %d", backendURL, w.Code, http.StatusOK)
-	}
-}
-
-// TestRetryProxy_RoundRobinAcrossAllBackends is a full integration test verifying
-// that the proxy handler distributes requests across all healthy backends.
-func TestRetryProxy_RoundRobinAcrossAllBackends(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	// Set up two real httptest backends.
-	bA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("a"))
-	}))
-	defer bA.Close()
-	bB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("b"))
-	}))
-	defer bB.Close()
-
-	aURL, _ := url.Parse(bA.URL)
-	bURL, _ := url.Parse(bB.URL)
-
-	// Build a route with two backends.
-	_ = &router.Route{
-		ID:         "lb-route",
-		PathPrefix: "/api",
-		Backend:    aURL.Host,
-		Backends: []store.Backend{
-			{URL: aURL.Host, Weight: 1},
-			{URL: bURL.Host, Weight: 1},
-		},
-		Enabled: true,
-	}
-
-	// Create a minimal DB and router.Manager so Handler can compile regex if needed.
-	db := newProxyTestDB(t)
-	if err := db.CreateRoute(&store.Route{
-		ID: "lb-route", PathPrefix: "/api", Backend: aURL.Host, Enabled: true,
-	}); err != nil {
-		t.Fatalf("CreateRoute error: %v", err)
-	}
-	mgr := router.NewManager(db)
-	_ = mgr
-	// Verify round-robin using the balancer directly (unit test).
-	bl := newBalancer([]store.Backend{
-		{URL: aURL.Host, Weight: 1},
-		{URL: bURL.Host, Weight: 1},
-	})
-	seen := make(map[string]int)
-	for i := 0; i < 20; i++ {
-		picked, _ := bl.pick()
-		seen[picked.URL]++
-	}
-	// Both backends should appear at least once.
-	if seen[aURL.Host] == 0 || seen[bURL.Host] == 0 {
-		t.Errorf("seen = %v — both backends should appear", seen)
 	}
 }
 
@@ -1118,63 +908,6 @@ func TestProxyLegacyInvalidBackendWeights_ReturnsStructuredErrorWithoutPanicking
 	}
 }
 
-func TestProxySingleOpenBackend_StillProxiesWithoutPanicking(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("upstream-ok"))
-	}))
-	defer upstream.Close()
-
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	for i := 0; i < circuitFailureThreshold; i++ {
-		localCS.recordFailure(upstream.URL)
-	}
-	if !localCS.isOpen(upstream.URL) {
-		t.Fatal("upstream should be open in circuit breaker precondition")
-	}
-
-	origCS := cs
-	cs = localCS
-	defer func() { cs = origCS }()
-
-	db := newProxyTestDB(t)
-	if err := db.CreateRoute(&store.Route{
-		ID:         "single-open-route",
-		PathPrefix: "/api",
-		Backend:    upstream.URL,
-		Enabled:    true,
-	}); err != nil {
-		t.Fatalf("CreateRoute() error = %v", err)
-	}
-
-	mgr := router.NewManager(db)
-	engine := gin.New()
-	engine.Any("/*proxyPath", Handler(mgr, nil))
-
-	req := httptest.NewRequest(http.MethodGet, "/api/users", nil)
-	resp := httptest.NewRecorder()
-
-	var recovered any
-	func() {
-		defer func() {
-			recovered = recover()
-		}()
-		engine.ServeHTTP(resp, req)
-	}()
-
-	if recovered != nil {
-		t.Fatalf("ServeHTTP panicked: %v", recovered)
-	}
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d, body=%s", resp.Code, http.StatusOK, resp.Body.String())
-	}
-	if strings.TrimSpace(resp.Body.String()) != "upstream-ok" {
-		t.Fatalf("body = %q, want %q", resp.Body.String(), "upstream-ok")
-	}
-}
-
 func TestProxyPreservesForwardedHTTPSProtoFromReverseProxy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1399,127 +1132,6 @@ func TestProxyTransport_DisableResponseBuffering(t *testing.T) {
 	}
 }
 
-// --- Circuit Breaker Tests ---
-
-func TestCircuitBreaker_ClosedByDefault(t *testing.T) {
-	// Use a fresh state to avoid bleed from other tests.
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	if localCS.isOpen("http://a") {
-		t.Error("new backend should not be open by default")
-	}
-}
-
-func TestCircuitBreaker_OpensAfterThreshold(t *testing.T) {
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	backend := "http://circuit-test"
-
-	// Fail up to threshold - 1: should still be closed
-	for i := 0; i < circuitFailureThreshold-1; i++ {
-		localCS.recordFailure(backend)
-		if localCS.isOpen(backend) {
-			t.Errorf("isOpen after %d failures = true, want false (threshold=%d)", i+1, circuitFailureThreshold)
-		}
-	}
-
-	// One more failure: crosses threshold → should open
-	localCS.recordFailure(backend)
-	if !localCS.isOpen(backend) {
-		t.Errorf("isOpen after %d failures = false, want true", circuitFailureThreshold)
-	}
-}
-
-func TestCircuitBreaker_RecordSuccessResetsFailureCount(t *testing.T) {
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	backend := "http://reset-test"
-
-	for i := 0; i < circuitFailureThreshold; i++ {
-		localCS.recordFailure(backend)
-	}
-	// Now open
-	if !localCS.isOpen(backend) {
-		t.Fatal("circuit should be open after threshold failures")
-	}
-
-	// Simulate recovery window passing
-	localCS.breakers[backend].lastFailure = time.Now().Add(-circuitRecoveryWindow - time.Second)
-	localCS.breakers[backend].state = circuitHalfOpen
-
-	// Success: should close
-	localCS.recordSuccess(backend)
-	if localCS.isOpen(backend) {
-		t.Error("isOpen after recordSuccess = true, want false")
-	}
-}
-
-func TestCircuitBreaker_RecoversAfterRecoveryWindow(t *testing.T) {
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	backend := "http://recover-test"
-
-	for i := 0; i < circuitFailureThreshold; i++ {
-		localCS.recordFailure(backend)
-	}
-	if !localCS.isOpen(backend) {
-		t.Fatal("circuit should be open after threshold failures")
-	}
-
-	// Advance time past recovery window
-	localCS.breakers[backend].lastFailure = time.Now().Add(-circuitRecoveryWindow - time.Second)
-	// isOpen should allow the probe through (half-open)
-	if localCS.isOpen(backend) {
-		t.Error("isOpen after recovery window = true, want false (half-open probe)")
-	}
-}
-
-func TestCircuitBreaker_IgnoresEmptyURL(t *testing.T) {
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	localCS.recordFailure("")
-	localCS.recordSuccess("")
-	if localCS.isOpen("") {
-		t.Error("isOpen on empty URL should return false")
-	}
-}
-
-func TestBalancer_PickSkipsOpenBackends(t *testing.T) {
-	localCS := &circuitState{breakers: map[string]*circuitBreaker{}}
-	// Pre-open one backend
-	localCS.recordFailure("http://b")
-	for i := 1; i < circuitFailureThreshold; i++ {
-		localCS.recordFailure("http://b")
-	}
-	// Now "http://b" is open
-	if !localCS.isOpen("http://b") {
-		t.Fatal("http://b should be open")
-	}
-
-	backends := []store.Backend{
-		{URL: "http://a", Weight: 1},
-		{URL: "http://b", Weight: 1},
-	}
-
-	// Temporarily swap the global cs
-	origCS := cs
-	cs = localCS
-	defer func() { cs = origCS }()
-
-	bl := newBalancer(backends)
-	seen := map[string]int{}
-	for i := 0; i < 20; i++ {
-		bk, ok := bl.pick()
-		if !ok {
-			continue
-		}
-		seen[bk.URL]++
-	}
-	// "http://b" should never be picked
-	if seen["http://b"] > 0 {
-		t.Errorf("open backend http://b was picked %d times, want 0", seen["http://b"])
-	}
-	// "http://a" should be the only one picked
-	if seen["http://a"] == 0 {
-		t.Error("healthy backend http://a was never picked")
-	}
-}
-
 func TestTransportCache_ReturnsSameInstanceForSameKey(t *testing.T) {
 	tc := newTransportCache()
 	key := transportKey{DialTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, MaxIdleConns: 10}
@@ -1550,9 +1162,8 @@ func TestTransportCache_DefaultIdleConnsWhenZero(t *testing.T) {
 	key := transportKey{DialTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, MaxIdleConns: 0}
 
 	tr := tc.get(key)
-	// Default should be 2 when MaxIdleConns is 0
-	if tr.MaxIdleConnsPerHost != 2 {
-		t.Errorf("MaxIdleConnsPerHost = %d, want 2", tr.MaxIdleConnsPerHost)
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32", tr.MaxIdleConnsPerHost)
 	}
 }
 

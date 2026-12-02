@@ -19,9 +19,12 @@ import (
 
 // JSONStore implements Store backed by JSON files on disk.
 type JSONStore struct {
-	dir string
-	mu  sync.RWMutex
-	data storeData
+	dir             string
+	mu              sync.RWMutex
+	data            storeData
+	pendingKeyUsage map[string]struct{}
+	usageTimer      *time.Timer
+	closed          bool
 }
 
 type storeData struct {
@@ -105,10 +108,27 @@ func (s *JSONStore) save() error {
 	if err := os.WriteFile(tmp, raw, 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	// Every successful snapshot already includes the latest usage for every key.
+	clear(s.pendingKeyUsage)
+	return nil
 }
 
-func (s *JSONStore) Close() error { return nil }
+func (s *JSONStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.usageTimer != nil {
+		s.usageTimer.Stop()
+		s.usageTimer = nil
+	}
+	if len(s.pendingKeyUsage) == 0 {
+		return nil
+	}
+	return s.save()
+}
 
 // ---- Routes ----
 
@@ -443,8 +463,13 @@ func (s *JSONStore) CreateApiKey(k *ApiKey) error {
 func (s *JSONStore) UpdateApiKey(k *ApiKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.data.ApiKeys[k.ID]; !ok {
+	current, ok := s.data.ApiKeys[k.ID]
+	if !ok {
 		return sql.ErrNoRows
+	}
+	// An admin edit may have read the key before a concurrent request touched it.
+	if current.LastUsedAt != nil && (k.LastUsedAt == nil || current.LastUsedAt.After(*k.LastUsedAt)) {
+		k.LastUsedAt = current.LastUsedAt
 	}
 	k.UpdatedAt = time.Now()
 	s.data.ApiKeys[k.ID] = *k

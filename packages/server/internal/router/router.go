@@ -3,6 +3,7 @@ package router
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -11,13 +12,13 @@ import (
 
 // RouteAuthConfig is the compiled runtime representation of a route's auth configuration.
 type RouteAuthConfig struct {
-	ApiKeyEnabled    bool
-	ApiKeyHeader     string // default "X-API-Key"
-	GatewayEnabled   bool
-	GatewayLoginMode string
-	Whitelist        []string
-	RateLimit        int
-	Burst            int
+	ApiKeyEnabled        bool
+	ApiKeyHeader         string // default "X-API-Key"
+	GatewayEnabled       bool
+	GatewayLoginMode     string
+	Whitelist            []string
+	RateLimit            int
+	Burst                int
 	CORSAllowedOrigins   string
 	CORSAllowedMethods   string
 	CORSAllowedHeaders   string
@@ -39,33 +40,34 @@ type ApiKeyEntry struct {
 }
 
 type Route struct {
-	ID            string
-	Name          string
-	Host          string
-	PathPrefix    string
-	Backend       string
-	Backends      []store.Backend
-	StripPrefix   bool
-	Enabled       bool
-	Priority      int
+	Pool        *BackendPool `json:"-"`
+	ID          string
+	Name        string
+	Host        string
+	PathPrefix  string
+	Backend     string
+	Backends    []store.Backend
+	StripPrefix bool
+	Enabled     bool
+	Priority    int
 	// RouteType: "proxy" (default) or "static"
-	Type       string
-	StaticRoot string // local directory for static file serving
-	StaticSPA  bool   // SPA fallback to index.html on 404
+	Type          string
+	StaticRoot    string // local directory for static file serving
+	StaticSPA     bool   // SPA fallback to index.html on 404
 	TLSCert       string
 	TLSKey        string
 	TLSEnabled    bool
 	HTTPSRedirect bool
 	TimeoutMs     int
 	RetryAttempts int
-	PathMatchMode  string // "prefix"|"exact"|"regex"
-	HeaderName     string
-	HeaderValue    string
-	RewriteTarget  string
-	RedirectCode   int
-	PathRegex      *regexp.Regexp  // compiled regex (runtime only)
-	AuthConfig     *RouteAuthConfig // route-level auth config (nil = no auth)
-	ApiKeys        []ApiKeyEntry    // compiled api keys for this route
+	PathMatchMode string // "prefix"|"exact"|"regex"
+	HeaderName    string
+	HeaderValue   string
+	RewriteTarget string
+	RedirectCode  int
+	PathRegex     *regexp.Regexp   // compiled regex (runtime only)
+	AuthConfig    *RouteAuthConfig // route-level auth config (nil = no auth)
+	ApiKeys       []ApiKeyEntry    // compiled api keys for this route
 	// Header manipulation
 	SetRequestHeaders     map[string]string
 	RemoveRequestHeaders  []string
@@ -129,6 +131,18 @@ func (m *Manager) loadRoutes() {
 	result := compileRoutes(routes, authConfigs, apiKeys)
 
 	m.mu.Lock()
+	previous := make(map[string]*Route, len(m.routes))
+	for i := range m.routes {
+		previous[m.routes[i].ID] = &m.routes[i]
+	}
+	for i := range result {
+		r := &result[i]
+		if old := previous[r.ID]; old != nil && slices.Equal(old.EffectiveBackends(), r.EffectiveBackends()) {
+			r.Pool = old.Pool
+		} else {
+			r.Pool = newBackendPool(r.EffectiveBackends())
+		}
+	}
 	m.routes = result
 	m.mu.Unlock()
 }

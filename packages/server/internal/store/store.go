@@ -29,6 +29,7 @@ type Store interface {
 	GetApiKey(id string) (*ApiKey, error)
 	FindApiKeyBySecret(secret string) (*ApiKey, error)
 	CreateApiKey(k *ApiKey) error
+	RecordApiKeyUse(id string, at time.Time)
 	UpdateApiKey(k *ApiKey) error
 	DeleteApiKey(id string) error
 

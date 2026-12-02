@@ -343,7 +343,11 @@ func startForeground() {
 	if err != nil {
 		log.Fatalf("Failed to init database: %v", err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("Failed to flush API key usage on shutdown: %v", err)
+		}
+	}()
 
 	// Initialize access log store
 	accessLogStore, err := store.NewAccessLogStore(cfg.Database.Path, 10000)
